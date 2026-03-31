@@ -28,8 +28,12 @@ services:
       - /etc/passwd:/etc/passwd:ro
       - /etc/group:/etc/group:ro
       - /mnt:/mnt:rw
+      - /etc/shadow:/etc/shadow:ro
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+      - /run/user/1000/gdm/Xauthority:/root/.Xauthority:ro
+
       # Grant display access to X Server.
-      - /tmp/.X11-unix:/tmp/.X11-unix
+      # - /tmp/.X11-unix:/tmp/.X11-unix
       # Grant audio access to PulseAudio.
       - ${XDG_RUNTIME_DIR}/pulse/native:${XDG_RUNTIME_DIR}/pulse/native
     # entrypoint: '/bin/bash -c "source docker/envrc; bash"'
@@ -51,3 +55,5 @@ services:
       - WORKDIR=${WORKDIR}
       - DOCKER_CONTAINER=container-onnx
       - HOME=${HOME}
+      - DISPLAY=:1
+      - XAUTHORITY=/root/.Xauthority
