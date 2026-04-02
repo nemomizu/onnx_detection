@@ -16,12 +16,12 @@ ARG main_repo_name="onnx_detection"
 ARG main_repo_path="/home/nemoto/${main_repo_name}"
 WORKDIR ${main_repo_path}
 
-ENV http_proxy=http://proxy.mei.co.jp:8080/
-ENV HTTP_PROXY=http://proxy.mei.co.jp:8080/
-ENV ftp_proxy=http://proxy.mei.co.jp:8080/
-ENV FTP_PROXY=http://proxy.mei.co.jp:8080/
-ENV https_proxy=http://proxy.mei.co.jp:8080/
-ENV HTTPS_PROXY=http://proxy.mei.co.jp:8080/
+#ENV http_proxy=http://proxy.mei.co.jp:8080/
+#ENV HTTP_PROXY=http://proxy.mei.co.jp:8080/
+#ENV ftp_proxy=http://proxy.mei.co.jp:8080/
+#ENV FTP_PROXY=http://proxy.mei.co.jp:8080/
+#ENV https_proxy=http://proxy.mei.co.jp:8080/
+#ENV HTTPS_PROXY=http://proxy.mei.co.jp:8080/
 
 # Install packages
 RUN set -x \

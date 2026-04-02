@@ -1,5 +1,5 @@
 import os
-os.environ["CUDA_VISIBLE_DEVICES"] = "1"
+# os.environ["CUDA_VISIBLE_DEVICES"] = "1"
 
 import argparse
 import threading
@@ -19,6 +19,40 @@ import onnxruntime
 MAX_NUM_CLASSES = 200
 rds = np.random.RandomState(seed=526)
 COLORS = [((rds.random((3,)) * 0.6 + 0.3) * 255).astype(np.uint8).tolist() for _ in range(MAX_NUM_CLASSES)]
+
+
+def letterbox_4_3(image: np.ndarray, target_hw: Tuple[int, int]):
+    """
+    image: (H, W, C)
+    target_hw: (H, W) = (576, 768) など（4:3）
+    
+    return:
+        padded_image
+        scale
+        pad (x_pad, y_pad)
+    """
+    h, w = image.shape[:2]
+    target_h, target_w = target_hw
+
+    # スケール（アスペクト維持）
+    scale = min(target_w / w, target_h / h)
+
+    new_w = int(w * scale)
+    new_h = int(h * scale)
+
+    resized = cv2.resize(image, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+
+    # パディング量
+    pad_w = target_w - new_w
+    pad_h = target_h - new_h
+
+    pad_left = pad_w // 2
+    pad_top = pad_h // 2
+
+    padded = np.zeros((target_h, target_w, 3), dtype=image.dtype)
+    padded[pad_top:pad_top + new_h, pad_left:pad_left + new_w] = resized
+
+    return padded, scale, (pad_left, pad_top)
 
 
 def fast_grid_crop_custom_np(image: np.ndarray, crop_params: np.ndarray, target_size: Tuple[int, int]) -> np.ndarray:
@@ -237,6 +271,13 @@ def preprocess_frame(
     height, width = frame.shape[:2]
     base_image_size = [height, width]
 
+    det_meta = {
+        "infer_mode": infer_mode,
+        "crop_scales": None,
+        "crop_shifts": None,
+        "letterbox": None,
+    }
+
     if infer_mode == "crop":
         scale_list = []
         shift_list = []
@@ -246,7 +287,7 @@ def preprocess_frame(
             scale_list.append(sca)
             shift_list.append(shif)
 
-        # 全体画像ぶん
+        # full image branch
         scale_list.append([1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
         shift_list.append([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
 
@@ -258,21 +299,22 @@ def preprocess_frame(
             input_size=(det_input_hw[0], det_input_hw[1], 3),
             crop_params=crop_params
         )
-        # org_size = cv2.resize(frame, (det_input_hw[1], det_input_hw[0]), interpolation=cv2.INTER_LINEAR)
-        # x = np.concatenate([x, org_size[None, ...]], axis=0)
+
+        det_meta["crop_scales"] = scale_list
+        det_meta["crop_shifts"] = shift_list
 
     elif infer_mode == "resize_only":
-        scale_list = np.array([[1.0, 1.0, 1.0, 1.0, 1.0, 1.0]], dtype=np.float32)
-        shift_list = np.array([[0.0, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32)
-
-        resized = cv2.resize(frame, (det_input_hw[1], det_input_hw[0]), interpolation=cv2.INTER_LINEAR)
-        x = resized[None, ...]
+        padded, letterbox_meta = letterbox_image(
+            frame,
+            (det_input_hw[0], det_input_hw[1])  # (H, W)
+        )
+        x = padded[None, ...]
+        det_meta["letterbox"] = letterbox_meta
 
     else:
         raise ValueError(f"Unsupported infer_mode: {infer_mode}")
 
     x = x[..., ::-1].transpose((0, 3, 1, 2)).astype(np.float32) / 255.0
-    print(x.shape)
 
     depth_input = np.stack([cv2.resize(frame, (depth_input_hw[1], depth_input_hw[0]), interpolation=cv2.INTER_LINEAR)])
     depth_input = depth_input[..., ::-1].transpose((0, 3, 1, 2)).astype(np.float32) / 255.0
@@ -282,10 +324,8 @@ def preprocess_frame(
         "frame": frame,
         "x_det": x,
         "x_depth": depth_input,
-        "scale_list": scale_list,
-        "shift_list": shift_list,
+        "det_meta": det_meta,
     }
-
 
 
 # def postprocess_detection(
@@ -331,31 +371,80 @@ def preprocess_frame(
 #     label = output[:, 5].astype(np.int32)
 #     return bbox, score, label
 
-
 def postprocess_detection(
     output_onnx: np.ndarray,
-    scale_list: np.ndarray,
-    shift_list: np.ndarray,
+    det_meta: dict,
     ignore_labels: List[int],
     conf_thres: float,
+    det_input_hw: Tuple[int, int],
 ):
     output = []
-    num_outputs = len(scale_list)
+    det_h, det_w = det_input_hw
+    norm = np.array([det_w, det_h, det_w, det_h, 1, 1], dtype=np.float32)
 
-    for batch in range(num_outputs):
-        detection = output_onnx[batch].copy()
+    infer_mode = det_meta["infer_mode"]
+
+    if infer_mode == "crop":
+        scale_list = det_meta["crop_scales"]
+        shift_list = det_meta["crop_shifts"]
+
+        num_outputs = len(scale_list)
+        for batch in range(num_outputs):
+            detection = output_onnx[batch].copy()
+
+            mask = np.isin(detection[..., 5], ignore_labels)
+            detection[..., 4] = np.where(mask, 0.0, detection[..., 4])
+
+            detection = detection[detection[:, 4] > conf_thres]
+            if detection.size == 0:
+                continue
+
+            detection = detection / norm
+            detection *= scale_list[batch]
+            detection += shift_list[batch]
+            output.extend(detection)
+
+    elif infer_mode == "resize_only":
+        letterbox = det_meta["letterbox"]
+
+        scale = float(letterbox["scale"])
+        pad_left = float(letterbox["pad_left"])
+        pad_top = float(letterbox["pad_top"])
+        orig_w = float(letterbox["orig_w"])
+        orig_h = float(letterbox["orig_h"])
+
+        detection = output_onnx[0].copy()
 
         mask = np.isin(detection[..., 5], ignore_labels)
         detection[..., 4] = np.where(mask, 0.0, detection[..., 4])
 
         detection = detection[detection[:, 4] > conf_thres]
-        if detection.size == 0:
-            continue
+        if detection.size > 0:
+            # まず model input 上の pixel 座標へ
+            detection = detection / norm
+            detection[:, [0, 2]] *= det_w
+            detection[:, [1, 3]] *= det_h
 
-        detection = detection / np.array([768, 576, 768, 576, 1, 1], dtype=np.float32)
-        detection *= scale_list[batch]
-        detection += shift_list[batch]
-        output.extend(detection)
+            # padding を外す
+            detection[:, [0, 2]] -= pad_left
+            detection[:, [1, 3]] -= pad_top
+
+            # 元画像座標へ
+            detection[:, [0, 2]] /= scale
+            detection[:, [1, 3]] /= scale
+
+            # 範囲クリップ
+            detection[:, [0, 2]] = np.clip(detection[:, [0, 2]], 0, orig_w)
+            detection[:, [1, 3]] = np.clip(detection[:, [1, 3]], 0, orig_h)
+
+            # draw_bboxes_cv2 用に元画像正規化へ
+            detection[:, [0, 2]] /= orig_w
+            detection[:, [1, 3]] /= orig_h
+
+            output.extend(detection)
+
+    else:
+        raise ValueError(f"Unsupported infer_mode: {infer_mode}")
 
     if len(output) == 0:
         return (
@@ -371,6 +460,54 @@ def postprocess_detection(
     return bbox, score, label
 
 
+def letterbox_image(image: np.ndarray, target_hw: Tuple[int, int]):
+    """
+    Returns:
+        padded_image: (target_h, target_w, 3)
+        meta: {
+            "scale": float,
+            "pad_left": int,
+            "pad_top": int,
+            "new_w": int,
+            "new_h": int,
+            "target_w": int,
+            "target_h": int,
+            "orig_w": int,
+            "orig_h": int,
+        }
+    """
+    orig_h, orig_w = image.shape[:2]
+    target_h, target_w = target_hw
+
+    scale = min(target_w / orig_w, target_h / orig_h)
+
+    new_w = int(round(orig_w * scale))
+    new_h = int(round(orig_h * scale))
+
+    resized = cv2.resize(image, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+
+    pad_w = target_w - new_w
+    pad_h = target_h - new_h
+
+    pad_left = pad_w // 2
+    pad_top = pad_h // 2
+
+    padded = np.zeros((target_h, target_w, 3), dtype=image.dtype)
+    padded[pad_top:pad_top + new_h, pad_left:pad_left + new_w] = resized
+
+    meta = {
+        "scale": scale,
+        "pad_left": pad_left,
+        "pad_top": pad_top,
+        "new_w": new_w,
+        "new_h": new_h,
+        "target_w": target_w,
+        "target_h": target_h,
+        "orig_w": orig_w,
+        "orig_h": orig_h,
+    }
+    return padded, meta
+
 def infer_one(
     sess_det,
     sess_depth,
@@ -379,20 +516,20 @@ def infer_one(
     sample: dict,
     ignore_labels: List[int],
     conf_thres: float,
+    det_input_hw: Tuple[int, int],
 ):
     t0 = time.perf_counter()
     output_onnx = sess_det.run(None, {det_input_name: sample["x_det"]})[0]
     t1 = time.perf_counter()
 
-    # output_depth = sess_depth.run(None, {depth_input_name: sample["x_depth"]})
     t2 = time.perf_counter()
 
     bbox, score, label = postprocess_detection(
         output_onnx=output_onnx,
-        scale_list=sample["scale_list"],
-        shift_list=sample["shift_list"],
+        det_meta=sample["det_meta"],
         ignore_labels=ignore_labels,
         conf_thres=conf_thres,
+        det_input_hw=det_input_hw,
     )
     t3 = time.perf_counter()
 
@@ -405,8 +542,6 @@ def infer_one(
         "t_detect": t1 - t0,
         "t_depth": t2 - t1,
         "t_post": t3 - t2,
-        # 必要なら depth もここで使える
-        # "depth_image": np.squeeze(output_depth[3][0].transpose(1, 2, 0) * 255).astype(np.uint8),
         "depth_image": None,
     }
 
@@ -486,7 +621,7 @@ def main():
     parser.add_argument("--use_cuda", action="store_true", help="CUDAExecutionProvider を使う")
     parser.add_argument("--conf_thres", type=float, default=0.05)
     parser.add_argument("--score_thres_vis", type=float, default=0.1)
-    parser.add_argument("--queue_size", type=int, default=8, help="先読みキューサイズ")
+    parser.add_argument("--queue_size", type=int, default=12, help="先読みキューサイズ")
     parser.add_argument("--display_fps", type=float, default=0.0, help="0なら動画元FPS準拠。任意FPSで再生したい場合に指定")
     parser.add_argument(
         "--infer_mode",
@@ -519,7 +654,7 @@ def main():
         9: "stop_sign",
         10: "stop_mark",
     }
-    ignore_labels = [7, 8]
+    ignore_labels = []
 
     if args.output_mode == "display" and not can_use_display():
         print("[WARN] DISPLAY is not available. Fallback to save mode.")
@@ -616,8 +751,8 @@ def main():
                 sample=sample,
                 ignore_labels=ignore_labels,
                 conf_thres=args.conf_thres,
+                det_input_hw=det_input_hw,
             )
-
             vis = draw_bboxes_cv2(
                 image_bgr=result["frame"],
                 bboxes=result["bbox"],
