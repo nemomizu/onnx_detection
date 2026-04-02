@@ -202,63 +202,17 @@ def draw_bboxes_cv2(
     return out
 
 
-def create_sessions(det_model_path: str, depth_model_path: str, use_cuda: bool = True):
+def create_sessions(det_model_path: str, use_cuda: bool = True):
     providers = ['CUDAExecutionProvider', 'CPUExecutionProvider'] if use_cuda else ['CPUExecutionProvider']
 
     sess_options = onnxruntime.SessionOptions()
     sess_options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL
 
     sess_det = onnxruntime.InferenceSession(det_model_path, sess_options=sess_options, providers=providers)
-    sess_depth = onnxruntime.InferenceSession(depth_model_path, sess_options=sess_options, providers=providers)
 
     onnx.checker.check_model(onnx.load(det_model_path))
-    onnx.checker.check_model(onnx.load(depth_model_path))
 
-    return sess_det, sess_depth
-
-
-# def preprocess_frame(
-#     frame: np.ndarray,
-#     frame_index: int,
-#     crop_params: np.ndarray,
-#     det_input_hw: Tuple[int, int],
-#     depth_input_hw: Tuple[int, int],
-# ):
-#     height, width = frame.shape[:2]
-#     base_image_size = [height, width]
-
-#     scale_list = []
-#     shift_list = []
-#     for box in crop_params:
-#         sca, shif = _get_scale_and_shift(box.tolist(), base_image_size)
-#         scale_list.append(sca)
-#         shift_list.append(shif)
-
-#     scale_list.append([1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
-#     shift_list.append([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-
-#     scale_list = np.array(scale_list, dtype=np.float32)
-#     shift_list = np.array(shift_list, dtype=np.float32)
-
-#     x = fast_process_image_np(
-#         frame,
-#         input_size=(det_input_hw[0], det_input_hw[1], 3),
-#         crop_params=crop_params
-#     )
-#     x = x[..., ::-1].transpose((0, 3, 1, 2)).astype(np.float32) / 255.0
-
-#     depth_input = np.stack([cv2.resize(frame, (depth_input_hw[1], depth_input_hw[0]), interpolation=cv2.INTER_LINEAR)])
-#     depth_input = depth_input[..., ::-1].transpose((0, 3, 1, 2)).astype(np.float32) / 255.0
-
-#     return {
-#         "frame_index": frame_index,
-#         "frame": frame,
-#         "x_det": x,
-#         "x_depth": depth_input,
-#         "scale_list": scale_list,
-#         "shift_list": shift_list,
-#     }
-
+    return sess_det
 
 def preprocess_frame(
     frame: np.ndarray,
@@ -327,49 +281,6 @@ def preprocess_frame(
         "det_meta": det_meta,
     }
 
-
-# def postprocess_detection(
-#     output_onnx: np.ndarray,
-#     scale_list: np.ndarray,
-#     shift_list: np.ndarray,
-#     ignore_labels: List[int],
-#     conf_thres: float,
-# ):
-#     output = []
-#     num_crop_outputs = len(scale_list) - 1
-
-#     for batch in range(num_crop_outputs):
-#         detection = output_onnx[batch].copy()
-#         mask = np.isin(detection[..., 5], ignore_labels)
-#         detection[..., 4] = np.where(mask, 0.0, detection[..., 4])
-
-#         detection = detection[detection[:, 4] > conf_thres]
-#         if detection.size == 0:
-#             continue
-
-#         detection = detection / np.array([768, 576, 768, 576, 1, 1], dtype=np.float32)
-#         detection *= scale_list[batch]
-#         detection += shift_list[batch]
-#         output.extend(detection)
-
-#     detection = output_onnx[num_crop_outputs].copy()
-#     detection = detection[detection[:, 4] > conf_thres]
-#     if detection.size > 0:
-#         detection = detection / np.array([768, 576, 768, 576, 1, 1], dtype=np.float32)
-#         output.extend(detection)
-
-#     if len(output) == 0:
-#         return (
-#             np.zeros((0, 4), dtype=np.float32),
-#             np.zeros((0,), dtype=np.float32),
-#             np.zeros((0,), dtype=np.int32),
-#         )
-
-#     output = NMS(np.reshape(np.array(output, dtype=np.float32), (-1, 6)))
-#     bbox = output[:, :4]
-#     score = output[:, 4]
-#     label = output[:, 5].astype(np.int32)
-#     return bbox, score, label
 
 def postprocess_detection(
     output_onnx: np.ndarray,
@@ -510,9 +421,7 @@ def letterbox_image(image: np.ndarray, target_hw: Tuple[int, int]):
 
 def infer_one(
     sess_det,
-    sess_depth,
     det_input_name: str,
-    depth_input_name: str,
     sample: dict,
     ignore_labels: List[int],
     conf_thres: float,
@@ -522,8 +431,6 @@ def infer_one(
     output_onnx = sess_det.run(None, {det_input_name: sample["x_det"]})[0]
     t1 = time.perf_counter()
 
-    t2 = time.perf_counter()
-
     bbox, score, label = postprocess_detection(
         output_onnx=output_onnx,
         det_meta=sample["det_meta"],
@@ -531,7 +438,7 @@ def infer_one(
         conf_thres=conf_thres,
         det_input_hw=det_input_hw,
     )
-    t3 = time.perf_counter()
+    t2 = time.perf_counter()
 
     return {
         "frame_index": sample["frame_index"],
@@ -540,37 +447,8 @@ def infer_one(
         "score": score,
         "label": label,
         "t_detect": t1 - t0,
-        "t_depth": t2 - t1,
-        "t_post": t3 - t2,
-        "depth_image": None,
+        "t_post": t2 - t1,
     }
-
-
-# def producer_worker(
-#     cap: cv2.VideoCapture,
-#     crop_params: np.ndarray,
-#     det_input_hw: Tuple[int, int],
-#     depth_input_hw: Tuple[int, int],
-#     out_queue: queue.Queue,
-# ):
-#     frame_index = 0
-#     try:
-#         while True:
-#             ret, frame = cap.read()
-#             if not ret:
-#                 break
-
-#             sample = preprocess_frame(
-#                 frame=frame,
-#                 frame_index=frame_index,
-#                 crop_params=crop_params,
-#                 det_input_hw=det_input_hw,
-#                 depth_input_hw=depth_input_hw,
-#             )
-#             out_queue.put(sample)
-#             frame_index += 1
-#     finally:
-#         out_queue.put(None)
 
 
 def producer_worker(
@@ -678,9 +556,8 @@ def main():
 
     print("infer_mode  :", args.infer_mode)
 
-    sess_det, sess_depth = create_sessions(
+    sess_det = create_sessions(
         det_model_path=args.det_model,
-        depth_model_path=args.depth_model,
         use_cuda=args.use_cuda,
     )
 
@@ -688,19 +565,11 @@ def main():
     det_input_shape = sess_det.get_inputs()[0].shape
     det_output_name = sess_det.get_outputs()[0].name
 
-    depth_input_name = sess_depth.get_inputs()[0].name
-    depth_input_shape = sess_depth.get_inputs()[0].shape
-    depth_output_name = sess_depth.get_outputs()[0].name
 
     print("=== Detection model ===")
     print("Input name  :", det_input_name)
     print("Input shape :", det_input_shape)
     print("Output name :", det_output_name)
-
-    print("=== Depth model ===")
-    print("Input name  :", depth_input_name)
-    print("Input shape :", depth_input_shape)
-    print("Output name :", depth_output_name)
 
     det_input_hw = (576, 768)   # H, W
     depth_input_hw = (192, 640) # H, W
@@ -717,11 +586,6 @@ def main():
         print("output_video:", output_video)
 
     q_in = queue.Queue(maxsize=args.queue_size)
-    # producer = threading.Thread(
-    #     target=producer_worker,
-    #     args=(cap, crop_params, det_input_hw, depth_input_hw, q_in),
-    #     daemon=True,
-    # )
     producer = threading.Thread(
         target=producer_worker,
         args=(cap, crop_params, det_input_hw, depth_input_hw, args.infer_mode, q_in),
@@ -745,9 +609,7 @@ def main():
 
             result = infer_one(
                 sess_det=sess_det,
-                sess_depth=sess_depth,
                 det_input_name=det_input_name,
-                depth_input_name=depth_input_name,
                 sample=sample,
                 ignore_labels=ignore_labels,
                 conf_thres=args.conf_thres,
@@ -783,13 +645,11 @@ def main():
                 writer.write(vis)
 
             total_det += result["t_detect"]
-            total_depth += result["t_depth"]
             total_post += result["t_post"]
             count += 1
 
             pbar.set_postfix(
                 detect=f"{result['t_detect']:.4f}s",
-                depth=f"{result['t_depth']:.4f}s",
                 post=f"{result['t_post']:.4f}s",
             )
             pbar.update(1)
