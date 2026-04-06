@@ -219,7 +219,6 @@ def preprocess_frame(
     frame_index: int,
     crop_params: np.ndarray,
     det_input_hw: Tuple[int, int],
-    depth_input_hw: Tuple[int, int],
     infer_mode: str,
 ):
     height, width = frame.shape[:2]
@@ -270,14 +269,10 @@ def preprocess_frame(
 
     x = x[..., ::-1].transpose((0, 3, 1, 2)).astype(np.float32) / 255.0
 
-    depth_input = np.stack([cv2.resize(frame, (depth_input_hw[1], depth_input_hw[0]), interpolation=cv2.INTER_LINEAR)])
-    depth_input = depth_input[..., ::-1].transpose((0, 3, 1, 2)).astype(np.float32) / 255.0
-
     return {
         "frame_index": frame_index,
         "frame": frame,
         "x_det": x,
-        "x_depth": depth_input,
         "det_meta": det_meta,
     }
 
@@ -455,7 +450,6 @@ def producer_worker(
     cap: cv2.VideoCapture,
     crop_params: np.ndarray,
     det_input_hw: Tuple[int, int],
-    depth_input_hw: Tuple[int, int],
     infer_mode: str,
     out_queue: queue.Queue,
 ):
@@ -471,7 +465,6 @@ def producer_worker(
                 frame_index=frame_index,
                 crop_params=crop_params,
                 det_input_hw=det_input_hw,
-                depth_input_hw=depth_input_hw,
                 infer_mode=infer_mode,
             )
             out_queue.put(sample)
@@ -493,7 +486,6 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--video_path", type=str, required=True, help="入力AVIファイル")
     parser.add_argument("--det_model", type=str, required=True, help="Detection ONNX model path")
-    parser.add_argument("--depth_model", type=str, required=True, help="Depth ONNX model path")
     parser.add_argument("--output_mode", type=str, choices=["display", "save"], default="display")
     parser.add_argument("--output_video", type=str, default="./output/output_det.avi", help="output_mode=save の保存動画パス")
     parser.add_argument("--use_cuda", action="store_true", help="CUDAExecutionProvider を使う")
@@ -572,7 +564,6 @@ def main():
     print("Output name :", det_output_name)
 
     det_input_hw = (576, 768)   # H, W
-    depth_input_hw = (192, 640) # H, W
 
     writer = None
     if args.output_mode == "save":
@@ -588,7 +579,7 @@ def main():
     q_in = queue.Queue(maxsize=args.queue_size)
     producer = threading.Thread(
         target=producer_worker,
-        args=(cap, crop_params, det_input_hw, depth_input_hw, args.infer_mode, q_in),
+        args=(cap, crop_params, det_input_hw, args.infer_mode, q_in),
         daemon=True,
     )
     producer.start()
@@ -597,7 +588,6 @@ def main():
     wait_ms = max(1, int(1000.0 / display_fps))
 
     total_det = 0.0
-    total_depth = 0.0
     total_post = 0.0
     count = 0
 
@@ -663,7 +653,6 @@ def main():
         print("===== Summary =====")
         print(f"processed frames : {count}")
         print(f"avg detect       : {total_det / count:.4f} s")
-        print(f"avg depth        : {total_depth / count:.4f} s")
         print(f"avg postprocess  : {total_post / count:.4f} s")
 
     print("video inference finish")
